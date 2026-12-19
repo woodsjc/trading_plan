@@ -2,5 +2,5 @@
 *.egg-info
 .venv
 __pycache__
-options_info.db
-reports
+.pytest_cache
+.ruff_cache

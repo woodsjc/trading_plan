@@ -10,14 +10,21 @@ license-files = ["LICENSE"]
 dependencies = [
     "yfinance~=1.6.0",
     "scipy~=1.18.1",
+    "numpy~=2.5.2",
+    "pandas~=3.0.5",
 ]
 
 [project.optional-dependencies]
+curl = [
+    "curl_cffi~=0.16.0",
+]
 dev = [
     "pytest~=8.0",
-    "black~=24.0",
     "ruff~=0.16.4",
 ]
+
+[project.scripts]
+vrp-scanner = "vrp_scanner.cli:main"
 
 [build-system]
 requires = ["setuptools>=82", "wheel"]
@@ -28,16 +35,14 @@ package-dir = { "" = "src" }
 
 [tool.setuptools.packages.find]
 where = ["src"]
-
-[tool.black]
-line-length = 120
-target-version = ["py314"]
+include = ["vrp_scanner*"]
 
 [tool.ruff]
 line-length = 120
 target-version = "py314"
 
 [tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "BLE"]
 ignore = ["BLE001"]
 
 [tool.pytest.ini_options]
