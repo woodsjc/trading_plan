@@ -26,7 +26,7 @@ pip install -e ".[curl]"
 Run directly from the repository:
 
 ```bash
-python src/vrp_scanner.py
+PYTHONPATH=src python -m vrp_scanner
 ```
 
 Or, after installing:
@@ -50,8 +50,9 @@ vrp-scanner --output-dir /tmp/vrp-scan --symbols AAPL,SPY --sleep 0.5
 
 Configuration constants (`TIER1_STOCKS`, `TIER1_INDEX`,
 `EARNINGS_WINDOW_DAYS`, `EARNINGS_LOOKUP_FAILURE_POLICY`, `VRP_THRESHOLD`,
-`RISK_FREE_RATE`, and the IV/DTE bounds) live at the top of
-`src/vrp_scanner.py`.
+`RISK_FREE_RATE`, and the IV/DTE bounds) live in
+`src/vrp_scanner/config.py`. The package is organized into focused modules for
+pricing, market data, options, IV metrics, screening, reporting, and the CLI.
 
 Earnings lookup failures are excluded by default (fail closed). Override the
 default for a run with `--earnings-failure-policy include`. A successful lookup

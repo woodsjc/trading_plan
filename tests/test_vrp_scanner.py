@@ -5,6 +5,13 @@ import pandas as pd
 import pytest
 
 import vrp_scanner as vrp
+import vrp_scanner.cli as cli_mod
+import vrp_scanner.client as client_mod
+import vrp_scanner.earnings as earnings_mod
+import vrp_scanner.iv30 as iv30_mod
+import vrp_scanner.iv_rank as iv_rank_mod
+import vrp_scanner.options as options_mod
+import vrp_scanner.underlying as underlying_mod
 
 
 def _chain_df(rows):
@@ -148,7 +155,7 @@ def test_get_next_earnings_date_found_skips_nat():
 
 
 def test_get_next_earnings_date_calendar_and_table_fail(monkeypatch):
-    monkeypatch.setattr(vrp.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(client_mod.time, "sleep", lambda _seconds: None)
     tk = FakeTicker(
         "TEST",
         calendar_exc=RuntimeError("calendar down"),
@@ -162,7 +169,7 @@ def test_get_next_earnings_date_calendar_and_table_fail(monkeypatch):
 
 
 def test_get_next_earnings_date_table_failure_after_empty_calendar(monkeypatch):
-    monkeypatch.setattr(vrp.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(client_mod.time, "sleep", lambda _seconds: None)
     tk = FakeTicker("TEST", calendar={}, earnings_dates_exc=RuntimeError("table down"))
     result = vrp.get_next_earnings_date("TEST", tk=tk)
     assert result.status == vrp.EarningsStatus.FAILED
@@ -178,7 +185,7 @@ def test_get_next_earnings_date_not_found_when_lookup_succeeds():
 
 
 def test_get_next_earnings_date_retries_transient_failure(monkeypatch):
-    monkeypatch.setattr(vrp.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(client_mod.time, "sleep", lambda _seconds: None)
     today = vrp.market_today()
     future = today + timedelta(days=10)
 
@@ -210,8 +217,8 @@ def test_iv30_all_below_30d_does_not_extrapolate(monkeypatch):
         exp20: FakeChain(_chain_df([[100, 0.20, 0, 0, 1]])),
     }
     monkeypatch.setattr(
-        vrp,
-        "_new_ticker",
+        client_mod,
+        "new_ticker",
         lambda ticker: FakeTicker(ticker, chains=chains, options=[exp28, exp20]),
     )
     result = vrp.get_iv30_interp_and_nearest("TEST", 100.0, [(exp28, 28), (exp20, 20)])
@@ -230,8 +237,8 @@ def test_iv30_interpolates_variance_for_bracketing_expiries(monkeypatch):
         exp40: FakeChain(_chain_df([[100, 0.40, 0, 0, 1]])),
     }
     monkeypatch.setattr(
-        vrp,
-        "_new_ticker",
+        client_mod,
+        "new_ticker",
         lambda ticker: FakeTicker(ticker, chains=chains, options=[exp20, exp40]),
     )
     result = vrp.get_iv30_interp_and_nearest("TEST", 100.0, [(exp20, 20), (exp40, 40)])
@@ -245,8 +252,8 @@ def test_iv30_exact_30dte(monkeypatch):
     exp = (today + timedelta(days=30)).strftime("%Y-%m-%d")
     chains = {exp: FakeChain(_chain_df([[100, 0.25, 0, 0, 1]]))}
     monkeypatch.setattr(
-        vrp,
-        "_new_ticker",
+        client_mod,
+        "new_ticker",
         lambda ticker: FakeTicker(ticker, chains=chains, options=[exp]),
     )
     result = vrp.get_iv30_interp_and_nearest("TEST", 100.0, [(exp, 30)])
@@ -265,8 +272,8 @@ def test_iv30_all_above_30d_does_not_extrapolate(monkeypatch):
         exp50: FakeChain(_chain_df([[100, 0.50, 0, 0, 1]])),
     }
     monkeypatch.setattr(
-        vrp,
-        "_new_ticker",
+        client_mod,
+        "new_ticker",
         lambda ticker: FakeTicker(ticker, chains=chains, options=[exp40, exp50]),
     )
     result = vrp.get_iv30_interp_and_nearest("TEST", 100.0, [(exp40, 40), (exp50, 50)])
@@ -281,8 +288,8 @@ def test_iv30_single_expiry_bad_returns_nan(monkeypatch):
     exp = (today + timedelta(days=30)).strftime("%Y-%m-%d")
     chains = {exp: FakeChain(_chain_df([[100, None, 0, 0, 0]]))}
     monkeypatch.setattr(
-        vrp,
-        "_new_ticker",
+        client_mod,
+        "new_ticker",
         lambda ticker: FakeTicker(ticker, chains=chains, options=[exp]),
     )
     result = vrp.get_iv30_interp_and_nearest("TEST", 100.0, [(exp, 30)])
@@ -301,8 +308,8 @@ def test_iv30_both_expiries_bad_returns_nan(monkeypatch):
         exp40: FakeChain(_chain_df([[100, None, 0, 0, 0]])),
     }
     monkeypatch.setattr(
-        vrp,
-        "_new_ticker",
+        client_mod,
+        "new_ticker",
         lambda ticker: FakeTicker(ticker, chains=chains, options=[exp20, exp40]),
     )
     result = vrp.get_iv30_interp_and_nearest("TEST", 100.0, [(exp20, 20), (exp40, 40)])
@@ -317,8 +324,8 @@ def test_iv_for_exp_mid_price_wins_over_stale_yfinance_iv(monkeypatch):
     mid = vrp.bs_price(100.0, 100.0, tenor, vrp.RISK_FREE_RATE, 0.25, "call")
     chains = {exp: FakeChain(_chain_df([[100, 0.60, mid - 0.05, mid + 0.05, mid]]))}
     monkeypatch.setattr(
-        vrp,
-        "_new_ticker",
+        client_mod,
+        "new_ticker",
         lambda ticker: FakeTicker(ticker, chains=chains, options=[exp]),
     )
     result = vrp.get_iv30_interp_and_nearest("TEST", 100.0, [(exp, 30)])
@@ -331,8 +338,8 @@ def test_iv_for_exp_missing_mid_falls_back_to_yfinance_iv(monkeypatch):
     exp = (today + timedelta(days=30)).strftime("%Y-%m-%d")
     chains = {exp: FakeChain(_chain_df([[100, 0.30, 0, 0, 1]]))}
     monkeypatch.setattr(
-        vrp,
-        "_new_ticker",
+        client_mod,
+        "new_ticker",
         lambda ticker: FakeTicker(ticker, chains=chains, options=[exp]),
     )
     result = vrp.get_iv30_interp_and_nearest("TEST", 100.0, [(exp, 30)])
@@ -356,8 +363,8 @@ def test_expiry_iv_target_strike_selects_exact_contract_and_rejects_missing(monk
         )
     }
     monkeypatch.setattr(
-        vrp,
-        "_new_ticker",
+        client_mod,
+        "new_ticker",
         lambda ticker: FakeTicker(ticker, chains=chains, options=[exp]),
     )
     exact = vrp.get_expiry_iv("TEST", exp, 105.0, target_strike=100.0)
@@ -374,8 +381,8 @@ def test_iv30_one_bad_expiry_still_uses_other(monkeypatch):
         exp40: FakeChain(_chain_df([[100, 0.40, 0, 0, 1]])),
     }
     monkeypatch.setattr(
-        vrp,
-        "_new_ticker",
+        client_mod,
+        "new_ticker",
         lambda ticker: FakeTicker(
             ticker,
             chains=chains,
@@ -395,8 +402,8 @@ def test_iv_for_exp_rejects_crossed_quotes(monkeypatch):
     exp = (today + timedelta(days=30)).strftime("%Y-%m-%d")
     chains = {exp: FakeChain(_chain_df([[100, None, 2.0, 1.0, 1.5]]))}
     monkeypatch.setattr(
-        vrp,
-        "_new_ticker",
+        client_mod,
+        "new_ticker",
         lambda ticker: FakeTicker(ticker, chains=chains, options=[exp]),
     )
     result = vrp.get_iv30_interp_and_nearest("TEST", 100.0, [(exp, 30)])
@@ -408,8 +415,8 @@ def test_iv_for_exp_rejects_too_wide_spread_without_fallback(monkeypatch):
     exp = (today + timedelta(days=30)).strftime("%Y-%m-%d")
     chains = {exp: FakeChain(_chain_df([[100, None, 1.0, 3.0, 2.0]]))}
     monkeypatch.setattr(
-        vrp,
-        "_new_ticker",
+        client_mod,
+        "new_ticker",
         lambda ticker: FakeTicker(ticker, chains=chains, options=[exp]),
     )
     result = vrp.get_iv30_interp_and_nearest("TEST", 100.0, [(exp, 30)])
@@ -421,8 +428,8 @@ def test_atm_contract_fallback_keeps_real_dte(monkeypatch):
     exp = (today + timedelta(days=5)).strftime("%Y-%m-%d")
     chains = {exp: FakeChain(_chain_df([[100, 0.3, 1, 1, 1]]))}
     monkeypatch.setattr(
-        vrp,
-        "_new_ticker",
+        client_mod,
+        "new_ticker",
         lambda ticker: FakeTicker(ticker, chains=chains, options=[exp]),
     )
     cinfo = vrp.get_atm_contract_info("TEST", 100.0)
@@ -435,8 +442,8 @@ def test_alt_option_ticker_for_class_shares(monkeypatch):
     exp = (today + timedelta(days=30)).strftime("%Y-%m-%d")
     chains = {exp: FakeChain(_chain_df([[100, 0.3, 1, 1, 1]]))}
     monkeypatch.setattr(
-        vrp,
-        "_new_ticker",
+        client_mod,
+        "new_ticker",
         lambda ticker: FakeTicker(ticker, chains=chains, options=[exp]),
     )
     cinfo = vrp.get_atm_contract_info("BRK-B", 100.0)
@@ -545,8 +552,8 @@ def _make_iv_rank_inputs(sigmas, strike=100.0, exp_days=30, volume=10):
 
 def _install_iv_rank_option_history(monkeypatch, option_hist):
     monkeypatch.setattr(
-        vrp,
-        "_new_ticker",
+        client_mod,
+        "new_ticker",
         lambda ticker: FakeTicker(ticker, history_df=option_hist),
     )
 
@@ -636,7 +643,7 @@ def test_get_iv_rank_falls_back_to_alt_option_ticker(monkeypatch):
             return FakeTicker(ticker, history_df=option_hist)
         return FakeTicker(ticker, history_df=pd.DataFrame())
 
-    monkeypatch.setattr(vrp, "_new_ticker", factory)
+    monkeypatch.setattr(client_mod, "new_ticker", factory)
     result = vrp.get_iv_rank("TEST", 30.0, underlying, cinfo)
     assert result.n_points == 30
     assert np.isfinite(result.rank)
@@ -660,31 +667,31 @@ def _install_successful_scan(monkeypatch):
     )
     iv30 = vrp.IV30Result(iv30=30.0, nearest=29.0, dtes="28", expiries=cinfo.exp_str)
     rank = vrp.IVRankResult(rank=40.0, low=15.0, high=45.0, percentile=55.0, n_points=30)
-    monkeypatch.setattr(vrp, "_new_ticker", lambda symbol: object())
+    monkeypatch.setattr(client_mod, "new_ticker", lambda symbol: object())
     monkeypatch.setattr(
-        vrp,
+        earnings_mod,
         "get_next_earnings_date",
         lambda symbol, tk=None: vrp.EarningsLookupResult(vrp.EarningsStatus.NOT_FOUND),
     )
-    monkeypatch.setattr(vrp, "get_hv_and_price", lambda symbol, tk=None: hv)
+    monkeypatch.setattr(underlying_mod, "get_hv_and_price", lambda symbol, tk=None: hv)
     monkeypatch.setattr(
-        vrp,
+        options_mod,
         "get_atm_contract_info",
         lambda symbol, last_price, tk=None, chain_cache=None: cinfo,
     )
-    monkeypatch.setattr(vrp, "get_dividend_yield", lambda symbol, last_price, tk=None: 0.01)
+    monkeypatch.setattr(underlying_mod, "get_dividend_yield", lambda symbol, last_price, tk=None: 0.01)
     monkeypatch.setattr(
-        vrp,
+        iv30_mod,
         "get_iv30_interp_and_nearest",
         lambda symbol, last_price, candidates, q=0.0, tk=None, chain_cache=None: iv30,
     )
     monkeypatch.setattr(
-        vrp,
+        options_mod,
         "get_expiry_iv",
         lambda symbol, exp, last_price, q=0.0, tk=None, chain_cache=None, target_strike=None: 0.28,
     )
     monkeypatch.setattr(
-        vrp,
+        iv_rank_mod,
         "get_iv_rank",
         lambda symbol, current_iv, hist_1y, contract_info, q=0.0: rank,
     )
@@ -723,8 +730,8 @@ def test_main_uses_fixed_contract_iv_for_iv_rank(tmp_path, monkeypatch):
         captured["current_iv"] = current_iv
         return rank
 
-    monkeypatch.setattr(vrp, "get_expiry_iv", fake_expiry_iv)
-    monkeypatch.setattr(vrp, "get_iv_rank", fake_rank)
+    monkeypatch.setattr(options_mod, "get_expiry_iv", fake_expiry_iv)
+    monkeypatch.setattr(iv_rank_mod, "get_iv_rank", fake_rank)
     vrp.main(["--output-dir", str(tmp_path), "--symbols", "AAPL", "--sleep", "0"])
     assert captured["target_strike"] == cinfo.strike
     assert captured["current_iv"] == pytest.approx(28.0)
@@ -733,7 +740,7 @@ def test_main_uses_fixed_contract_iv_for_iv_rank(tmp_path, monkeypatch):
 def test_main_missing_price_is_skipped(tmp_path, monkeypatch, capsys):
     _install_successful_scan(monkeypatch)
     no_price = vrp.HVResult(10.0, 10.0, 10.0, 0.0, pd.DataFrame({"Close": [0.0]}))
-    monkeypatch.setattr(vrp, "get_hv_and_price", lambda symbol, tk=None: no_price)
+    monkeypatch.setattr(underlying_mod, "get_hv_and_price", lambda symbol, tk=None: no_price)
     vrp.main(["--output-dir", str(tmp_path), "--symbols", "AAPL", "--sleep", "0"])
     _, results_path = vrp.get_output_paths(tmp_path)
     assert pd.read_csv(results_path).empty
@@ -746,7 +753,7 @@ def test_main_earnings_inside_window_is_excluded_with_reason(tmp_path, monkeypat
     _install_successful_scan(monkeypatch)
     earnings_date = vrp.market_today() + timedelta(days=5)
     monkeypatch.setattr(
-        vrp,
+        earnings_mod,
         "get_next_earnings_date",
         lambda symbol, tk=None: vrp.EarningsLookupResult(vrp.EarningsStatus.FOUND, date=earnings_date),
     )
@@ -766,7 +773,7 @@ def test_main_earnings_outside_window_is_included(tmp_path, monkeypatch):
     _install_successful_scan(monkeypatch)
     earnings_date = vrp.market_today() + timedelta(days=60)
     monkeypatch.setattr(
-        vrp,
+        earnings_mod,
         "get_next_earnings_date",
         lambda symbol, tk=None: vrp.EarningsLookupResult(vrp.EarningsStatus.FOUND, date=earnings_date),
     )
@@ -780,7 +787,7 @@ def test_main_earnings_outside_window_is_included(tmp_path, monkeypatch):
 def test_main_lookup_failure_excluded_by_default_with_reason(tmp_path, monkeypatch):
     _install_successful_scan(monkeypatch)
     monkeypatch.setattr(
-        vrp,
+        earnings_mod,
         "get_next_earnings_date",
         lambda symbol, tk=None: vrp.EarningsLookupResult(
             vrp.EarningsStatus.FAILED,
@@ -800,7 +807,7 @@ def test_main_lookup_failure_excluded_by_default_with_reason(tmp_path, monkeypat
 def test_main_lookup_failure_policy_can_include(tmp_path, monkeypatch):
     _install_successful_scan(monkeypatch)
     monkeypatch.setattr(
-        vrp,
+        earnings_mod,
         "get_next_earnings_date",
         lambda symbol, tk=None: vrp.EarningsLookupResult(
             vrp.EarningsStatus.FAILED,
@@ -830,7 +837,7 @@ def test_main_lookup_failure_policy_can_include(tmp_path, monkeypatch):
 def test_main_no_data_path_writes_both_csvs(tmp_path, monkeypatch, capsys):
     _install_successful_scan(monkeypatch)
     empty_hv = vrp.HVResult(np.nan, np.nan, np.nan, np.nan, pd.DataFrame())
-    monkeypatch.setattr(vrp, "get_hv_and_price", lambda symbol, tk=None: empty_hv)
+    monkeypatch.setattr(underlying_mod, "get_hv_and_price", lambda symbol, tk=None: empty_hv)
     vrp.main(["--output-dir", str(tmp_path), "--symbols", "AAPL", "--sleep", "0"])
     excluded_path, results_path = vrp.get_output_paths(tmp_path)
     assert excluded_path.exists()
@@ -844,7 +851,7 @@ def test_main_no_data_path_writes_both_csvs(tmp_path, monkeypatch, capsys):
 def test_main_invalid_hv_is_skipped(tmp_path, monkeypatch, capsys):
     _install_successful_scan(monkeypatch)
     bad_hv = vrp.HVResult(10.0, 10.0, np.nan, 100.0, pd.DataFrame({"Close": [100.0]}))
-    monkeypatch.setattr(vrp, "get_hv_and_price", lambda symbol, tk=None: bad_hv)
+    monkeypatch.setattr(underlying_mod, "get_hv_and_price", lambda symbol, tk=None: bad_hv)
     vrp.main(["--output-dir", str(tmp_path), "--symbols", "AAPL", "--sleep", "0"])
     excluded_path, results_path = vrp.get_output_paths(tmp_path)
     assert results_path.exists()
@@ -863,7 +870,7 @@ def test_main_single_symbol_error_does_not_abort_scan(tmp_path, monkeypatch, cap
             raise RuntimeError("boom")
         return hv
 
-    monkeypatch.setattr(vrp, "get_hv_and_price", hv_for)
+    monkeypatch.setattr(underlying_mod, "get_hv_and_price", hv_for)
     vrp.main(["--output-dir", str(tmp_path), "--symbols", "BAD,AAPL", "--sleep", "0"])
     _, results_path = vrp.get_output_paths(tmp_path)
     results = pd.read_csv(results_path)
@@ -880,3 +887,11 @@ def test_main_dry_run_creates_no_files(tmp_path, monkeypatch, capsys):
     output = capsys.readouterr().out
     assert "Dry run" in output
     assert "AAPL" in output
+
+
+def test_cli_module_main_entrypoint_writes_csvs(tmp_path, monkeypatch):
+    _install_successful_scan(monkeypatch)
+    cli_mod.main(["--output-dir", str(tmp_path), "--symbols", "AAPL", "--sleep", "0"])
+    _, results_path = vrp.get_output_paths(tmp_path)
+    results = pd.read_csv(results_path)
+    assert list(results["Ticker"]) == ["AAPL"]

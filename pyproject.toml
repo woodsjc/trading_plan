@@ -24,7 +24,7 @@ dev = [
 ]
 
 [project.scripts]
-vrp-scanner = "vrp_scanner:main"
+vrp-scanner = "vrp_scanner.cli:main"
 
 [build-system]
 requires = ["setuptools>=82", "wheel"]
@@ -32,7 +32,10 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
 package-dir = { "" = "src" }
-py-modules = ["vrp_scanner"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["vrp_scanner*"]
 
 [tool.ruff]
 line-length = 120
