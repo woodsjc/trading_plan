@@ -20,7 +20,6 @@ curl = [
 ]
 dev = [
     "pytest~=8.0",
-    "black~=24.0",
     "ruff~=0.16.4",
 ]
 
@@ -35,15 +34,12 @@ build-backend = "setuptools.build_meta"
 package-dir = { "" = "src" }
 py-modules = ["vrp_scanner"]
 
-[tool.black]
-line-length = 120
-target-version = ["py314"]
-
 [tool.ruff]
 line-length = 120
 target-version = "py314"
 
 [tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "BLE"]
 ignore = ["BLE001"]
 
 [tool.pytest.ini_options]

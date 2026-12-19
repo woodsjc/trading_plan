@@ -1,4 +1,4 @@
-name: Lint Python
+name: Lint and Test Python
 
 on:
   push:
@@ -26,3 +26,19 @@ jobs:
       - name: Formatter
         if: success() || failure()
         run: ruff format --check --diff .
+
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Setup
+        uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+          cache: pip
+
+      - name: Install project and dev dependencies
+        run: pip install -e ".[dev]"
+
+      - name: Run tests
+        run: pytest -q

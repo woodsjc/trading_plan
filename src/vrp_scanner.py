@@ -1,7 +1,29 @@
+"""VRP scanner.
+
+Scans a tier-1 universe of US stocks and index ETFs, filters out names with
+upcoming earnings, and estimates historical/implied volatility metrics from
+yfinance data.
+
+Important limitations:
+
+- yfinance data is unofficial and may be incomplete, delayed, or changed.
+- Historical option-chain data is limited, so IV rank/percentile is computed
+  from one fixed near-term contract's trading history. It is not a true 52-week
+  or 30-day IV rank: DTE, moneyness, and the contract listing history vary.
+- IV30 is interpolated from the nearest expiries bracketing 30 DTE.
+- This tool is for research/education only and is not financial advice.
+"""
+
+import argparse
 import logging
 import time
+from collections import Counter
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+from enum import StrEnum
 from pathlib import Path
+from typing import Any
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -21,11 +43,51 @@ except Exception:
 
 MARKET_TZ = ZoneInfo("America/New_York")
 EARNINGS_WINDOW_DAYS = 21
-EXCLUDE_UNKNOWN_EARNINGS = False
+EARNINGS_LOOKUP_FAILURE_POLICY = "exclude"
+EARNINGS_LOOKUP_RETRIES = 3
+EARNINGS_LOOKUP_BACKOFF_SECONDS = 0.25
 VRP_THRESHOLD = 1.2
-OUTPUT_DIR = Path(__file__).resolve().parent.parent
-EARNINGS_EXCLUDED_CSV = OUTPUT_DIR / "earnings_excluded.csv"
-SCAN_RESULTS_CSV = OUTPUT_DIR / "vrp_scan_results.csv"
+DEFAULT_SLEEP_SECONDS = 0.4
+RISK_FREE_RATE = 0.045
+IV_MIN = 0.05
+IV_MAX = 1.50
+MIN_DTE = 20
+MAX_DTE = 55
+TARGET_DTE = 30
+MIN_HISTORY_POINTS = 20
+MIN_PRICE_HISTORY = 35
+INTRINSIC_TOLERANCE = 0.95
+MAX_RELATIVE_SPREAD = 0.50
+TRAILING_DIVIDEND_DAYS = 365
+MAX_IV_HISTORY_POINTS = 252
+IV_RANK_FLAT_TOLERANCE = 1e-6
+
+EXCLUDED_COLUMNS = ["Ticker", "Next_Earnings", "Days_To_Earnings", "Reason", "Lookup_Error"]
+RESULT_COLUMNS = [
+    "Ticker",
+    "Type",
+    "Price",
+    "Scan_Timestamp",
+    "Data_Source",
+    "Expiry",
+    "Next_Earnings",
+    "Days_To_Earnings",
+    "HV10",
+    "HV20",
+    "HV30",
+    "IV30",
+    "IV30_nearest",
+    "IV_low_hist",
+    "IV_high_hist",
+    "IV_Rank",
+    "IV_Perc",
+    "IV_Rank_N",
+    "IV_Rank_Expiry",
+    "IV_Rank_Strike",
+    "VRP_30",
+    "VRP_20",
+    "Prem30",
+]
 
 TIER1_STOCKS = [
     "AAPL",
@@ -106,6 +168,54 @@ TIER1_INDEX = ["SPY", "QQQ", "IWM", "DIA", "XLE", "XLF", "XLK", "GLD", "SLV", "T
 ALL_SYMBOLS = TIER1_STOCKS + TIER1_INDEX
 
 
+@dataclass
+class HVResult:
+    hv10: float
+    hv20: float
+    hv30: float
+    price: float
+    history: pd.DataFrame
+
+
+@dataclass
+class ContractInfo:
+    exp_str: str
+    strike: float
+    occ: str
+    alt_tickers: list[str]
+    candidates: list[tuple[str, int]]
+
+
+@dataclass
+class IV30Result:
+    iv30: float
+    nearest: float
+    dtes: str
+    expiries: str
+
+
+@dataclass
+class IVRankResult:
+    rank: float
+    low: float
+    high: float
+    percentile: float
+    n_points: int
+
+
+class EarningsStatus(StrEnum):
+    FOUND = "found"
+    NOT_FOUND = "not_found"
+    FAILED = "failed"
+
+
+@dataclass
+class EarningsLookupResult:
+    status: EarningsStatus
+    date: date | None = None
+    reason: str | None = None
+
+
 def market_today() -> date:
     """Return the current date in US market time (America/New_York)."""
     return datetime.now(MARKET_TZ).date()
@@ -116,189 +226,520 @@ def parse_date(s: str) -> date:
     return date.fromisoformat(s)
 
 
+def get_output_paths(output_dir: Path | str) -> tuple[Path, Path]:
+    """Return (earnings_excluded_csv, scan_results_csv) for an output directory."""
+    directory = Path(output_dir).expanduser()
+    return directory / "earnings_excluded.csv", directory / "vrp_scan_results.csv"
+
+
+def _new_ticker(symbol: str) -> Any:
+    return yf.Ticker(symbol, session=session)
+
+
+def _to_float(value: Any) -> float:
+    try:
+        result = float(value)
+    except TypeError, ValueError:
+        return np.nan
+    return result if np.isfinite(result) else np.nan
+
+
+def _round_or_nan(value: Any, ndigits: int) -> float:
+    number = _to_float(value)
+    return round(number, ndigits) if np.isfinite(number) else np.nan
+
+
+def _pause(seconds: float) -> None:
+    if seconds > 0:
+        time.sleep(seconds)
+
+
 def bs_price(S, K, T, r, sigma, opt_type="call", q=0.0):
+    """Black-Scholes price for a European call or put (decimal IV, not percent).
+
+    Returns NaN for invalid inputs. Raises ValueError for an unknown opt_type.
+    """
+    if opt_type not in ("call", "put"):
+        raise ValueError(f"opt_type must be 'call' or 'put', got {opt_type!r}")
+    values = (S, K, T, r, sigma, q)
+    if not all(np.isfinite(_to_float(v)) for v in values):
+        return np.nan
     if T <= 0 or sigma <= 0 or S <= 0 or K <= 0:
-        return 0
+        return np.nan
     d1 = (np.log(S / K) + (r - q + 0.5 * sigma**2) * T) / (sigma * np.sqrt(T))
     d2 = d1 - sigma * np.sqrt(T)
     if opt_type == "call":
-        return S * np.exp(-q * T) * norm.cdf(d1) - K * np.exp(-r * T) * norm.cdf(d2)
-    else:
-        return K * np.exp(-r * T) * norm.cdf(-d2) - S * np.exp(-q * T) * norm.cdf(-d1)
+        return float(S * np.exp(-q * T) * norm.cdf(d1) - K * np.exp(-r * T) * norm.cdf(d2))
+    return float(K * np.exp(-r * T) * norm.cdf(-d2) - S * np.exp(-q * T) * norm.cdf(-d1))
 
 
-def calc_iv(mkt_price, S, K, T, r=0.045, opt_type="call", q=0.0):
+def calc_iv(mkt_price, S, K, T, r=RISK_FREE_RATE, opt_type="call", q=0.0):
+    """Invert Black-Scholes for IV; returns a decimal IV or NaN on failure."""
+    if opt_type not in ("call", "put"):
+        raise ValueError(f"opt_type must be 'call' or 'put', got {opt_type!r}")
+    mkt = _to_float(mkt_price)
+    spot = _to_float(S)
+    strike = _to_float(K)
+    tenor = _to_float(T)
+    rate = _to_float(r)
+    div_yield = _to_float(q)
+    if not all(np.isfinite(v) for v in (mkt, spot, strike, tenor, rate, div_yield)):
+        return np.nan
+    if mkt <= 0 or tenor <= 0 or spot <= 0 or strike <= 0:
+        return np.nan
     try:
-        if mkt_price <= 0 or T <= 0 or S <= 0:
+        if opt_type == "call":
+            intrinsic = max(spot * np.exp(-div_yield * tenor) - strike * np.exp(-rate * tenor), 0.0)
+        else:
+            intrinsic = max(strike * np.exp(-rate * tenor) - spot * np.exp(-div_yield * tenor), 0.0)
+        if mkt < intrinsic * INTRINSIC_TOLERANCE:
             return np.nan
-        # intrinsic bound
-        intrinsic = (
-            max(S * np.exp(-q * T) - K * np.exp(-r * T), 0)
-            if opt_type == "call"
-            else max(K * np.exp(-r * T) - S * np.exp(-q * T), 0)
-        )
-        if mkt_price < intrinsic * 0.95:
-            return np.nan
-        return brentq(lambda s: bs_price(S, K, T, r, s, opt_type, q) - mkt_price, 0.01, 5.0, maxiter=200)
-    except Exception:
+
+        def objective(sigma: float) -> float:
+            price = bs_price(spot, strike, tenor, rate, sigma, opt_type, div_yield)
+            return price - mkt if np.isfinite(price) else np.nan
+
+        return float(brentq(objective, 0.01, 5.0, maxiter=200))
+    except ValueError, RuntimeError, ZeroDivisionError, FloatingPointError:
         return np.nan
 
 
-def get_next_earnings_date(ticker):
-    """Return the next upcoming earnings date (datetime.date) or None if it can't be found."""
-    today = market_today()
-    try:
-        tk = yf.Ticker(ticker, session=session)
-    except Exception as e:
-        logger.debug("%s: ticker creation failed: %s", ticker, e)
-        return None
-    dates = []
+def _call_with_retries(func: Callable[[], Any], symbol: str, label: str) -> Any:
+    last_exception: Exception | None = None
+    for attempt in range(EARNINGS_LOOKUP_RETRIES):
+        try:
+            return func()
+        except Exception as exc:
+            last_exception = exc
+            logger.debug(
+                "%s: %s attempt %d/%d failed: %s",
+                symbol,
+                label,
+                attempt + 1,
+                EARNINGS_LOOKUP_RETRIES,
+                exc,
+            )
+            if attempt + 1 < EARNINGS_LOOKUP_RETRIES:
+                time.sleep(EARNINGS_LOOKUP_BACKOFF_SECONDS * (2**attempt))
+    assert last_exception is not None
+    raise last_exception
 
-    def _add_dates(raw):
+
+def get_next_earnings_date(ticker: str, tk: Any = None) -> EarningsLookupResult:
+    """Look up the next future earnings date.
+
+    Returns an explicit result that distinguishes a found date, a successful
+    lookup with no upcoming date, and a lookup failure. Failures are retried
+    with bounded exponential backoff.
+    """
+    today = market_today()
+    if tk is None:
+        try:
+            tk = _call_with_retries(lambda: _new_ticker(ticker), ticker, "ticker creation")
+        except Exception as exc:
+            logger.warning("%s: earnings ticker creation failed: %s", ticker, exc)
+            return EarningsLookupResult(EarningsStatus.FAILED, reason=str(exc))
+
+    dates: list[date] = []
+    failures: list[str] = []
+
+    def _add_dates(raw: Any) -> None:
         if raw is None:
             return
         if isinstance(raw, (list, tuple, np.ndarray, pd.Series, pd.Index)):
             items = list(raw)
         else:
             items = [raw]
-        for d in items:
+        for item in items:
             try:
-                ts = pd.Timestamp(d)
+                ts = pd.Timestamp(item)
                 if pd.isna(ts):
                     continue
                 dates.append(ts.date())
-            except Exception as e:
-                logger.debug("%s: bad earnings date %r: %s", ticker, d, e)
+            except Exception as exc:
+                logger.debug("%s: bad earnings date %r: %s", ticker, item, exc)
 
-    # Source 1: calendar (fast, usually has the next confirmed/estimated date)
     try:
-        cal = tk.calendar
+        cal = _call_with_retries(lambda: tk.calendar, ticker, "calendar lookup")
         if isinstance(cal, dict):
             _add_dates(cal.get("Earnings Date"))
         elif isinstance(cal, pd.DataFrame) and "Earnings Date" in cal.index:
             _add_dates(cal.loc["Earnings Date"].dropna().tolist())
-    except Exception as e:
-        logger.debug("%s: calendar lookup failed: %s", ticker, e)
+    except Exception as exc:
+        failures.append(f"calendar: {exc}")
+        logger.warning("%s: calendar lookup failed after retries: %s", ticker, exc)
 
-    # Source 2: earnings-dates table (fallback if calendar gave nothing in the future)
     if not any(d >= today for d in dates):
         try:
-            ed = tk.get_earnings_dates(limit=8)
-            if ed is not None and not ed.empty:
-                _add_dates(ed.index)
-        except Exception as e:
-            logger.debug("%s: get_earnings_dates failed: %s", ticker, e)
+            earnings_dates = _call_with_retries(
+                lambda: tk.get_earnings_dates(limit=8),
+                ticker,
+                "earnings dates lookup",
+            )
+            if earnings_dates is not None and not earnings_dates.empty:
+                _add_dates(earnings_dates.index)
+        except Exception as exc:
+            failures.append(f"earnings_dates: {exc}")
+            logger.warning("%s: earnings dates lookup failed after retries: %s", ticker, exc)
 
     future = sorted(d for d in dates if isinstance(d, date) and d >= today)
-    return future[0] if future else None
+    if future:
+        return EarningsLookupResult(EarningsStatus.FOUND, date=future[0])
+    if failures:
+        return EarningsLookupResult(EarningsStatus.FAILED, reason="; ".join(failures))
+    return EarningsLookupResult(EarningsStatus.NOT_FOUND)
 
 
-def get_hv_and_price(ticker):
+def get_hv_and_price(ticker: str, tk: Any = None) -> HVResult:
+    """Compute HV10/20/30 from adjusted closes and the latest raw close."""
     try:
-        hist = yf.Ticker(ticker, session=session).history(period="1y", auto_adjust=True)
-        if hist.empty or len(hist) < 35:
-            return np.nan, np.nan, np.nan, np.nan, hist
-        close = hist["Close"]
-        log_ret = np.log(close / close.shift(1)).dropna()
-        hv10 = log_ret.tail(10).std() * np.sqrt(252) * 100
-        hv20 = log_ret.tail(20).std() * np.sqrt(252) * 100
-        hv30 = log_ret.tail(30).std() * np.sqrt(252) * 100
-        last_price = float(close.iloc[-1])
-        return float(hv10), float(hv20), float(hv30), last_price, hist
-    except Exception as e:
-        logger.debug("%s: history lookup failed: %s", ticker, e)
-        return np.nan, np.nan, np.nan, np.nan, pd.DataFrame()
+        if tk is None:
+            tk = _new_ticker(ticker)
+        hist = tk.history(period="1y", auto_adjust=False)
+        if hist is None or hist.empty or len(hist) < MIN_PRICE_HISTORY or "Close" not in hist.columns:
+            return HVResult(np.nan, np.nan, np.nan, np.nan, pd.DataFrame())
+        raw_close = pd.to_numeric(hist["Close"], errors="coerce")
+        adj_close = pd.to_numeric(hist["Adj Close"], errors="coerce") if "Adj Close" in hist.columns else raw_close
+        price = _to_float(raw_close.iloc[-1])
+        if not np.isfinite(price) or price <= 0:
+            price = np.nan
+        valid = adj_close.where(np.isfinite(adj_close) & (adj_close > 0))
+        log_ret = np.log(valid / valid.shift(1)).replace([np.inf, -np.inf], np.nan).dropna()
+
+        def _hv(window: int) -> float:
+            tail = log_ret.tail(window)
+            if len(tail) < window:
+                return np.nan
+            value = float(tail.std() * np.sqrt(252) * 100)
+            return value if np.isfinite(value) and value > 0 else np.nan
+
+        return HVResult(_hv(10), _hv(20), _hv(30), price, hist)
+    except Exception as exc:
+        logger.debug("%s: history lookup failed: %s", ticker, exc)
+        return HVResult(np.nan, np.nan, np.nan, np.nan, pd.DataFrame())
 
 
-def get_dividend_yield(ticker, last_price):
+def get_dividend_yield(ticker: str, last_price: float, tk: Any = None) -> float:
     """Return the trailing 1-year dividend yield as a fraction (0.0 if unavailable)."""
     try:
-        if not last_price or last_price <= 0:
+        price = _to_float(last_price)
+        if not np.isfinite(price) or price <= 0:
             return 0.0
-        divs = yf.Ticker(ticker, session=session).dividends
+        if tk is None:
+            tk = _new_ticker(ticker)
+        divs = tk.dividends
         if divs is None or divs.empty:
             return 0.0
-        cutoff = pd.Timestamp.now(tz=divs.index.tz) - pd.Timedelta(days=365)
+        if not isinstance(divs.index, pd.DatetimeIndex):
+            divs = divs.copy()
+            divs.index = pd.to_datetime(divs.index)
+        cutoff = pd.Timestamp.now(tz=divs.index.tz) - pd.Timedelta(days=TRAILING_DIVIDEND_DAYS)
         trailing = divs[divs.index >= cutoff]
-        return float(trailing.sum() / last_price)
-    except Exception as e:
-        logger.debug("%s: dividend yield lookup failed: %s", ticker, e)
+        total = float(pd.to_numeric(trailing, errors="coerce").sum())
+        result = total / price
+        return result if np.isfinite(result) and result >= 0 else 0.0
+    except Exception as exc:
+        logger.debug("%s: dividend yield lookup failed: %s", ticker, exc)
         return 0.0
 
 
-def get_atm_contract_info(ticker, last_price):
+def _get_option_chain(tk: Any, exp: str, chain_cache: dict[str, Any] | None) -> Any:
+    if chain_cache is not None and exp in chain_cache:
+        return chain_cache[exp]
+    chain = tk.option_chain(exp)
+    if chain_cache is not None:
+        chain_cache[exp] = chain
+    return chain
+
+
+def get_atm_contract_info(
+    ticker: str,
+    last_price: float,
+    tk: Any = None,
+    chain_cache: dict[str, Any] | None = None,
+) -> ContractInfo | None:
+    """Find the near-30-DTE ATM call and build its OCC contract symbol."""
     try:
-        tk = yf.Ticker(ticker, session=session)
+        price = _to_float(last_price)
+        if not np.isfinite(price) or price <= 0:
+            return None
+        if tk is None:
+            tk = _new_ticker(ticker)
         exps = tk.options
         if not exps:
             return None
         today = market_today()
-        # find 25-50 DTE expiry for IV30
-        candidates = []
+        candidates: list[tuple[str, int]] = []
         for exp in exps:
-            d = parse_date(exp)
-            days = (d - today).days
-            if 20 <= days <= 55:
+            try:
+                days = (parse_date(exp) - today).days
+            except ValueError:
+                continue
+            if MIN_DTE <= days <= MAX_DTE:
                 candidates.append((exp, days))
         if not candidates:
-            # Fallback: use the expiry closest to 30 DTE, keeping its real DTE
-            fallback = []
+            fallback: list[tuple[str, int]] = []
             for exp in exps:
-                days = (parse_date(exp) - today).days
+                try:
+                    days = (parse_date(exp) - today).days
+                except ValueError:
+                    continue
                 if days > 0:
                     fallback.append((exp, days))
             if not fallback:
                 return None
-            fallback.sort(key=lambda x: abs(x[1] - 30))
+            fallback.sort(key=lambda item: abs(item[1] - TARGET_DTE))
             candidates = [fallback[0]]
-        candidates.sort(key=lambda x: abs(x[1] - 30))
+        candidates.sort(key=lambda item: abs(item[1] - TARGET_DTE))
         exp_str, _ = candidates[0]
-        chain = tk.option_chain(exp_str)
+        chain = _get_option_chain(tk, exp_str, chain_cache)
         calls = chain.calls
-        if calls.empty:
+        if calls is None or calls.empty or "strike" not in calls.columns:
             return None
-        atm = calls.iloc[(abs(calls["strike"] - last_price)).argsort()[:1]].iloc[0]
+        strikes = pd.to_numeric(calls["strike"], errors="coerce")
+        valid_calls = calls[strikes.notna() & (strikes > 0)]
+        if valid_calls.empty:
+            return None
+        valid_strikes = pd.to_numeric(valid_calls["strike"], errors="coerce")
+        atm = valid_calls.iloc[(valid_strikes - price).abs().argsort()[:1]].iloc[0]
         strike = float(atm["strike"])
-        # Build OCC symbol for history download: e.g. SPY260930C00770000
         strike_int = round(strike * 1000)
-        exp_YYMMDD = parse_date(exp_str).strftime("%y%m%d")
+        exp_yymmdd = parse_date(exp_str).strftime("%y%m%d")
         root = ticker.upper().replace(".", "-")
-        occ = f"{root}{exp_YYMMDD}C{strike_int:08d}"
-        # Some data sources use dots instead of dashes for class-share roots (e.g. BRK.B)
-        alt_tickers = [f"{root.replace('-', '.')}{exp_YYMMDD}C{strike_int:08d}"] if "-" in root else []
-        return {
-            "exp_str": exp_str,
-            "strike": strike,
-            "occ": occ,
-            "opt_ticker_yf": occ,
-            "alt_opt_tickers": alt_tickers,
-            "candidates": candidates,
-        }
-    except Exception as e:
-        logger.warning("%s: contract info error: %s", ticker, e)
+        occ = f"{root}{exp_yymmdd}C{strike_int:08d}"
+        alt_tickers = [f"{root.replace('-', '.')}{exp_yymmdd}C{strike_int:08d}"] if "-" in root else []
+        return ContractInfo(
+            exp_str=exp_str,
+            strike=strike,
+            occ=occ,
+            alt_tickers=alt_tickers,
+            candidates=candidates,
+        )
+    except Exception as exc:
+        logger.warning("%s: contract info error: %s", ticker, exc)
         return None
 
 
-def get_iv_rank(ticker, current_iv, last_price, hist_1y, contract_info, q=0.0):
+def _valid_iv(iv: float) -> bool:
+    return bool(np.isfinite(iv) and IV_MIN < iv < IV_MAX)
+
+
+def _row_float(row: Any, key: str) -> float:
     try:
-        if contract_info is None:
-            return np.nan, np.nan, np.nan, np.nan, np.nan
+        return _to_float(row.get(key, np.nan))
+    except Exception:
+        return np.nan
 
-        exp_str = contract_info["exp_str"]
-        strike = contract_info["strike"]
-        symbols = [contract_info["opt_ticker_yf"], *contract_info.get("alt_opt_tickers", [])]
 
-        # Download 1 year of this specific option contract history
-        # This is the key to get 52-week IV range without paid API
+def _iv_from_row(row: Any, spot: float, tenor: float, opt_type: str, q: float) -> float:
+    """Compute IV from a valid two-sided mid first, then yfinance IV fallback."""
+    strike = _row_float(row, "strike")
+    spot = _to_float(spot)
+    tenor = _to_float(tenor)
+    if not np.isfinite(strike) or strike <= 0 or not np.isfinite(spot) or spot <= 0:
+        return np.nan
+    if not np.isfinite(tenor) or tenor <= 0:
+        return np.nan
+    bid = _row_float(row, "bid")
+    ask = _row_float(row, "ask")
+    if (np.isfinite(bid) and bid < 0) or (np.isfinite(ask) and ask < 0):
+        return np.nan
+    if np.isfinite(bid) and np.isfinite(ask) and bid > 0 and ask > 0:
+        if ask < bid:
+            return np.nan
+        mid = (bid + ask) / 2.0
+        if mid > 0 and (ask - bid) / mid <= MAX_RELATIVE_SPREAD:
+            iv = calc_iv(mid, spot, strike, tenor, r=RISK_FREE_RATE, opt_type=opt_type, q=q)
+            if _valid_iv(iv):
+                return float(iv)
+    yf_iv = _row_float(row, "impliedVolatility")
+    if _valid_iv(yf_iv):
+        return float(yf_iv)
+    return np.nan
+
+
+def get_expiry_iv(
+    ticker: str,
+    exp: str,
+    last_price: float,
+    q: float = 0.0,
+    tk: Any = None,
+    chain_cache: dict[str, Any] | None = None,
+    target_strike: float | None = None,
+) -> float:
+    """Return IV (decimal) for one expiry, or NaN.
+
+    With ``target_strike`` set, use only the exact-strike call row (the fixed
+    contract used by IV rank). Otherwise return the median near-ATM IV across
+    calls and puts for IV30.
+    """
+    try:
+        if tk is None:
+            tk = _new_ticker(ticker)
+        chain = _get_option_chain(tk, exp, chain_cache)
+        today = market_today()
+        tenor = (parse_date(exp) - today).days / 365.0
+        spot = _to_float(last_price)
+        if not np.isfinite(tenor) or tenor <= 0 or not np.isfinite(spot) or spot <= 0:
+            return np.nan
+        ivs: list[float] = []
+        if target_strike is not None:
+            target = _to_float(target_strike)
+            if not np.isfinite(target) or target <= 0:
+                return np.nan
+            calls = chain.calls
+            if calls is None or calls.empty or "strike" not in calls.columns:
+                return np.nan
+            strikes = pd.to_numeric(calls["strike"], errors="coerce")
+            exact = calls[strikes.notna() & ((strikes - target).abs() <= 0.01)]
+            if exact.empty:
+                return np.nan
+            for _, row in exact.iterrows():
+                iv = _iv_from_row(row, spot, tenor, "call", q)
+                if _valid_iv(iv):
+                    ivs.append(float(iv))
+            return float(np.median(ivs)) if ivs else np.nan
+        for df, opt_type in ((chain.calls, "call"), (chain.puts, "put")):
+            if df is None or df.empty or "strike" not in df.columns:
+                continue
+            strikes = pd.to_numeric(df["strike"], errors="coerce")
+            valid = df[strikes.notna() & (strikes > 0)]
+            if valid.empty:
+                continue
+            valid_strikes = pd.to_numeric(valid["strike"], errors="coerce")
+            near = valid.iloc[(valid_strikes - spot).abs().argsort()[:5]]
+            for _, row in near.iterrows():
+                iv = _iv_from_row(row, spot, tenor, opt_type, q)
+                if _valid_iv(iv):
+                    ivs.append(float(iv))
+        return float(np.median(ivs)) if ivs else np.nan
+    except Exception as exc:
+        logger.debug("%s: IV for expiry %s failed: %s", ticker, exp, exc)
+        return np.nan
+
+
+def get_iv30_interp_and_nearest(
+    ticker: str,
+    last_price: float,
+    contract_candidates: list[tuple[str, int]],
+    q: float = 0.0,
+    tk: Any = None,
+    chain_cache: dict[str, Any] | None = None,
+) -> IV30Result:
+    """Interpolate total variance to 30 DTE and report the nearest-expiry IV (percent)."""
+    try:
+        if tk is None:
+            tk = _new_ticker(ticker)
+        ordered = sorted(contract_candidates, key=lambda item: item[1])
+        if not ordered:
+            return IV30Result(np.nan, np.nan, "", "")
+        lower = upper = None
+        for exp, days in ordered:
+            if days <= TARGET_DTE:
+                lower = (exp, days)
+            if days >= TARGET_DTE and upper is None:
+                upper = (exp, days)
+        if lower is None:
+            lower = ordered[0]
+        if upper is None:
+            upper = ordered[-1]
+
+        def iv_for_exp(exp: str) -> float:
+            return get_expiry_iv(ticker, exp, last_price, q=q, tk=tk, chain_cache=chain_cache)
+
+        if lower[0] == upper[0]:
+            iv = iv_for_exp(lower[0])
+            if pd.isna(iv):
+                return IV30Result(np.nan, np.nan, "", "")
+            return IV30Result(float(iv * 100), float(iv * 100), f"{lower[1]:.0f}", lower[0])
+
+        iv_low = iv_for_exp(lower[0])
+        iv_up = iv_for_exp(upper[0])
+        if pd.isna(iv_low) and pd.isna(iv_up):
+            return IV30Result(np.nan, np.nan, "", "")
+        if pd.isna(iv_low):
+            return IV30Result(float(iv_up * 100), float(iv_up * 100), f"{upper[1]:.0f}", upper[0])
+        if pd.isna(iv_up):
+            return IV30Result(float(iv_low * 100), float(iv_low * 100), f"{lower[1]:.0f}", lower[0])
+        t_low = lower[1] / 365.0
+        t_up = upper[1] / 365.0
+        t_target = TARGET_DTE / 365.0
+        if upper[1] != lower[1]:
+            weight = (t_target - t_low) / (t_up - t_low)
+            weight = min(max(weight, 0.0), 1.0)
+        else:
+            weight = 0.0
+        total_var = (1 - weight) * iv_low**2 * t_low + weight * iv_up**2 * t_up
+        iv30 = float(np.sqrt(total_var / t_target))
+        iv_nearest = iv_low if abs(lower[1] - TARGET_DTE) < abs(upper[1] - TARGET_DTE) else iv_up
+        return IV30Result(
+            float(iv30 * 100),
+            float(iv_nearest * 100),
+            f"{lower[1]:.0f}/{upper[1]:.0f}",
+            f"{lower[0]}/{upper[0]}",
+        )
+    except Exception as exc:
+        logger.debug("%s: IV30 error: %s", ticker, exc)
+        return IV30Result(np.nan, np.nan, "", "")
+
+
+def _filter_option_history(opt_hist: pd.DataFrame | None) -> pd.DataFrame:
+    if opt_hist is None or opt_hist.empty or "Close" not in opt_hist.columns:
+        return pd.DataFrame()
+    close = pd.to_numeric(opt_hist["Close"], errors="coerce")
+    price_ok = pd.Series(np.isfinite(close), index=opt_hist.index) & (close > 0)
+    if "Volume" in opt_hist.columns:
+        volume = pd.to_numeric(opt_hist["Volume"], errors="coerce").fillna(0)
+        volume_ok = volume > 0
+    else:
+        volume_ok = pd.Series(False, index=opt_hist.index)
+    return opt_hist[price_ok & volume_ok].copy()
+
+
+def get_iv_rank(
+    ticker: str,
+    current_iv: float,
+    hist_1y: pd.DataFrame,
+    contract_info: ContractInfo | None,
+    q: float = 0.0,
+) -> IVRankResult:
+    """Compute IV rank/percentile against the fixed contract's trading history.
+
+    ``current_iv`` is in percent-space (e.g. 30.0 for 30% IV). Both the current
+    and historical IVs refer to one fixed strike/expiry call contract; history
+    is filtered to positive volume/price observations and the configured
+    ``IV_MIN``/``IV_MAX`` bounds. DTE and moneyness change across that history,
+    so this is an approximation and its lookback is the contract's listing
+    history, not 52 weeks.
+    """
+    if contract_info is None:
+        return IVRankResult(np.nan, np.nan, np.nan, np.nan, 0)
+    current = _to_float(current_iv)
+    if not np.isfinite(current):
+        return IVRankResult(np.nan, np.nan, np.nan, np.nan, 0)
+    if hist_1y is None or hist_1y.empty or "Close" not in hist_1y.columns:
+        return IVRankResult(np.nan, np.nan, np.nan, np.nan, 0)
+    try:
+        strike = _to_float(contract_info.strike)
+        if not np.isfinite(strike) or strike <= 0:
+            return IVRankResult(np.nan, np.nan, np.nan, np.nan, 0)
+        exp_date = parse_date(contract_info.exp_str)
+        symbols = [contract_info.occ, *contract_info.alt_tickers]
         opt_hist = pd.DataFrame()
         for opt_symbol in symbols:
-            opt_hist = yf.Ticker(opt_symbol, session=session).history(period="1y", auto_adjust=True)
-            if not opt_hist.empty and len(opt_hist) >= 20:
+            try:
+                raw = _new_ticker(opt_symbol).history(period="1y", auto_adjust=False)
+            except Exception as exc:
+                logger.debug("%s: option history lookup failed for %s: %s", ticker, opt_symbol, exc)
+                continue
+            filtered = _filter_option_history(raw)
+            if len(filtered) > len(opt_hist):
+                opt_hist = filtered
+            if len(opt_hist) >= MIN_HISTORY_POINTS:
                 break
-        if opt_hist.empty or len(opt_hist) < 20:
-            return np.nan, np.nan, np.nan, np.nan, np.nan
+        if len(opt_hist) < MIN_HISTORY_POINTS:
+            return IVRankResult(np.nan, np.nan, np.nan, np.nan, len(opt_hist))
 
-        # Align dates
         merged = pd.merge(
             hist_1y[["Close"]].rename(columns={"Close": "Underlying"}),
             opt_hist[["Close"]].rename(columns={"Close": "OptClose"}),
@@ -306,219 +747,269 @@ def get_iv_rank(ticker, current_iv, last_price, hist_1y, contract_info, q=0.0):
             right_index=True,
             how="inner",
         )
-        if len(merged) < 20:
-            return np.nan, np.nan, np.nan, np.nan, np.nan
+        if len(merged) < MIN_HISTORY_POINTS:
+            return IVRankResult(np.nan, np.nan, np.nan, np.nan, len(merged))
 
-        iv_series = []
+        iv_series: list[float] = []
         today = market_today()
-        exp_date = parse_date(exp_str)
-        for idx, row in merged.tail(252).iterrows():
-            S = float(row["Underlying"])
-            opt_price = float(row["OptClose"])
-            # T = time to expiry on that historical date
-            hist_date = idx.date() if hasattr(idx, "date") else today
-            T = (exp_date - hist_date).days / 365
-            if T <= 0.01:
+        for idx, row in merged.tail(MAX_IV_HISTORY_POINTS).iterrows():
+            spot = _to_float(row["Underlying"])
+            opt_price = _to_float(row["OptClose"])
+            if not np.isfinite(spot) or spot <= 0 or not np.isfinite(opt_price) or opt_price <= 0:
                 continue
-            iv = calc_iv(opt_price, S, strike, T, opt_type="call", q=q)
-            if not np.isnan(iv):
-                iv_series.append(iv * 100)
+            hist_date = idx.date() if hasattr(idx, "date") else today
+            tenor = (exp_date - hist_date).days / 365.0
+            if tenor <= 0.01:
+                continue
+            iv = calc_iv(opt_price, spot, strike, tenor, r=RISK_FREE_RATE, opt_type="call", q=q)
+            if _valid_iv(iv):
+                iv_series.append(float(iv) * 100.0)
 
-        if len(iv_series) < 20:
-            return np.nan, np.nan, np.nan, np.nan, np.nan
-
-        iv_series = np.array(iv_series)
-        iv_low = float(np.min(iv_series))
-        iv_high = float(np.max(iv_series))
-        if iv_high == iv_low:
-            return 0.0, iv_low, iv_high, 50.0, len(iv_series)
-
-        iv_rank = (current_iv - iv_low) / (iv_high - iv_low) * 100
-        # IV Percentile: % of days IV was below current
-        iv_perc = float((iv_series < current_iv).sum() / len(iv_series) * 100)
-
-        return float(np.clip(iv_rank, 0, 100)), iv_low, iv_high, iv_perc, len(iv_series)
-    except Exception as e:
-        logger.debug("%s: IV rank error: %s", ticker, e)
-        return np.nan, np.nan, np.nan, np.nan, np.nan
-
-
-def get_iv30_interp_and_nearest(ticker, last_price, contract_candidates, q=0.0):
-    try:
-        tk = yf.Ticker(ticker, session=session)
-        today = market_today()
-        ordered = sorted(contract_candidates, key=lambda x: x[1])
-
-        # Find the two expiries bracketing 30 DTE
-        lower = upper = None
-        for exp, days in ordered:
-            if days <= 30:
-                lower = (exp, days)
-            if days >= 30 and upper is None:
-                upper = (exp, days)
-        if lower is None:
-            lower = ordered[0]
-        if upper is None:
-            upper = ordered[-1]
-
-        def iv_for_exp(exp):
-            chain = tk.option_chain(exp)
-            T = (parse_date(exp) - today).days / 365
-            ivs = []
-            for df, opt_type in [(chain.calls, "call"), (chain.puts, "put")]:
-                if df.empty:
-                    continue
-                near = df.iloc[(abs(df["strike"] - last_price)).argsort()[:5]]
-                for _, c in near.iterrows():
-                    raw_iv = c.get("impliedVolatility", np.nan)
-                    try:
-                        iv = float(raw_iv)
-                    except TypeError, ValueError:
-                        iv = np.nan
-                    if pd.isna(iv) or not 0.05 < iv < 1.50:
-                        try:
-                            strike = float(c["strike"])
-                            bid = float(c.get("bid", 0) or 0)
-                            ask = float(c.get("ask", 0) or 0)
-                            last = float(c.get("lastPrice", 0) or 0)
-                        except TypeError, ValueError:
-                            continue
-                        mid = (bid + ask) / 2 if bid > 0 and ask > 0 else last
-                        iv = calc_iv(mid, last_price, strike, T, opt_type=opt_type, q=q)
-                    if not pd.isna(iv) and 0.05 < iv < 1.50:
-                        ivs.append(float(iv))
-            return float(np.median(ivs)) if ivs else np.nan
-
-        if lower[0] == upper[0]:
-            iv = iv_for_exp(lower[0])
-            if pd.isna(iv):
-                return np.nan, np.nan, "", ""
-            return iv * 100, iv * 100, f"{lower[1]:.0f}", lower[0]
-
-        iv_low = iv_for_exp(lower[0])
-        iv_up = iv_for_exp(upper[0])
-        if pd.isna(iv_low) and pd.isna(iv_up):
-            return np.nan, np.nan, "", ""
-        if pd.isna(iv_low):
-            return iv_up * 100, iv_up * 100, f"{upper[1]:.0f}", upper[0]
-        if pd.isna(iv_up):
-            return iv_low * 100, iv_low * 100, f"{lower[1]:.0f}", lower[0]
-
-        # Interpolate total variance linearly in time, then convert back to IV at 30 DTE
-        t_low = lower[1] / 365
-        t_up = upper[1] / 365
-        t_target = 30 / 365
-        if upper[1] != lower[1]:
-            w = (t_target - t_low) / (t_up - t_low)
-            w = min(max(w, 0.0), 1.0)
-        else:
-            w = 0.0
-        total_var = (1 - w) * iv_low**2 * t_low + w * iv_up**2 * t_up
-        iv30 = float(np.sqrt(total_var / t_target))
-        iv_nearest = iv_low if abs(lower[1] - 30) < abs(upper[1] - 30) else iv_up
-        return float(iv30 * 100), float(iv_nearest * 100), f"{lower[1]:.0f}/{upper[1]:.0f}", f"{lower[0]}/{upper[0]}"
-    except Exception as e:
-        logger.debug("%s: IV30 error: %s", ticker, e)
-        return np.nan, np.nan, "", ""
+        if len(iv_series) < MIN_HISTORY_POINTS:
+            return IVRankResult(np.nan, np.nan, np.nan, np.nan, len(iv_series))
+        series = np.array(iv_series, dtype=float)
+        iv_low = float(np.min(series))
+        iv_high = float(np.max(series))
+        if iv_high - iv_low <= IV_RANK_FLAT_TOLERANCE:
+            return IVRankResult(0.0, iv_low, iv_high, 50.0, len(series))
+        rank = float(np.clip((current - iv_low) / (iv_high - iv_low) * 100.0, 0.0, 100.0))
+        percentile = float((series < current).sum() / len(series) * 100.0)
+        return IVRankResult(rank, iv_low, iv_high, percentile, len(series))
+    except Exception as exc:
+        logger.debug("%s: IV rank error: %s", ticker, exc)
+        return IVRankResult(np.nan, np.nan, np.nan, np.nan, 0)
 
 
-def main():
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Scan symbols for VRP and IV metrics.")
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=None,
+        help="Directory for output CSV files (default: current directory).",
+    )
+    parser.add_argument(
+        "--sleep",
+        type=float,
+        default=DEFAULT_SLEEP_SECONDS,
+        help=f"Seconds to pause between symbols (default: {DEFAULT_SLEEP_SECONDS}).",
+    )
+    parser.add_argument(
+        "--symbols",
+        type=str,
+        default=None,
+        help="Comma-separated symbols to scan instead of the built-in universe.",
+    )
+    parser.add_argument(
+        "--earnings-failure-policy",
+        choices=("exclude", "include"),
+        default=EARNINGS_LOOKUP_FAILURE_POLICY,
+        help="Behavior when earnings lookup fails (default: exclude).",
+    )
+    parser.add_argument("--dry-run", action="store_true", help="Print configuration and exit.")
+    return parser.parse_args(argv)
+
+
+def _format_optional_number(value: float, digits: int) -> str:
+    number = _to_float(value)
+    return f"{number:.{digits}f}" if np.isfinite(number) else "NaN"
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    """Run the scan, write output CSVs, and print the VRP screen."""
+    args = parse_args(argv)
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s: %(message)s")
-    results = []
-    excluded = []
+    output_dir = Path.cwd() if args.output_dir is None else Path(args.output_dir).expanduser()
+    earnings_path, results_path = get_output_paths(output_dir)
+    symbols = [s.strip().upper() for s in args.symbols.split(",") if s.strip()] if args.symbols else list(ALL_SYMBOLS)
     today = market_today()
     earnings_cutoff = today + timedelta(days=EARNINGS_WINDOW_DAYS)
+    if args.dry_run:
+        print(
+            f"Dry run: {len(symbols)} symbols, output_dir={output_dir}, "
+            f"earnings_failure_policy={args.earnings_failure_policy}, sleep={args.sleep}"
+        )
+        print("Symbols: " + ", ".join(symbols))
+        return
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    sleep_seconds = max(0.0, float(args.sleep))
+    results: list[dict[str, Any]] = []
+    excluded: list[dict[str, Any]] = []
+    skip_counts: Counter[str] = Counter()
+    scan_timestamp = datetime.now(MARKET_TZ).isoformat(timespec="seconds")
 
     print(
-        f"Scanning {len(ALL_SYMBOLS)} symbols for VRP + IV Rank "
+        f"Scanning {len(symbols)} symbols for VRP + IV Rank "
         f"(skipping stocks with earnings on or before {earnings_cutoff})...\n"
     )
-    for t in ALL_SYMBOLS:
-        # --- Earnings filter (stocks only; ETFs/indexes have no earnings) ---
-        next_earn = None
+
+    for symbol in symbols:
+        tk = None
+        try:
+            tk = _new_ticker(symbol)
+        except Exception as exc:
+            logger.warning("%s: ticker creation failed: %s", symbol, exc)
+
+        next_earn: date | None = None
         days_to_earn = np.nan
-        if t not in TIER1_INDEX:
+        if symbol not in TIER1_INDEX:
             try:
-                next_earn = get_next_earnings_date(t)
-            except Exception as e:
-                logger.debug("%s: earnings lookup failed: %s", t, e)
-                next_earn = None
-            if next_earn is not None:
+                earnings_result = get_next_earnings_date(symbol, tk=tk)
+            except Exception as exc:
+                earnings_result = EarningsLookupResult(EarningsStatus.FAILED, reason=str(exc))
+            if earnings_result.status == EarningsStatus.FAILED:
+                reason_text = earnings_result.reason or "unknown error"
+                if args.earnings_failure_policy == "exclude":
+                    print(f"{symbol}: EARNINGS LOOKUP FAILED ({reason_text}) - SKIPPED")
+                    excluded.append(
+                        {
+                            "Ticker": symbol,
+                            "Next_Earnings": None,
+                            "Days_To_Earnings": np.nan,
+                            "Reason": "lookup_failed",
+                            "Lookup_Error": reason_text,
+                        }
+                    )
+                    skip_counts["earnings_lookup_failed"] += 1
+                    _pause(sleep_seconds)
+                    continue
+                print(f"{symbol}: warning - earnings lookup failed ({reason_text}), keeping per policy")
+            elif earnings_result.status == EarningsStatus.FOUND and earnings_result.date is not None:
+                next_earn = earnings_result.date
                 days_to_earn = (next_earn - today).days
                 if next_earn <= earnings_cutoff:
-                    print(f"{t}: EARNINGS {next_earn} (in {days_to_earn}d) - SKIPPED")
-                    excluded.append({"Ticker": t, "Next_Earnings": next_earn, "Days_To_Earnings": days_to_earn})
-                    time.sleep(0.2)
+                    print(f"{symbol}: EARNINGS {next_earn} (in {days_to_earn}d) - SKIPPED")
+                    excluded.append(
+                        {
+                            "Ticker": symbol,
+                            "Next_Earnings": next_earn,
+                            "Days_To_Earnings": days_to_earn,
+                            "Reason": "earnings",
+                            "Lookup_Error": "",
+                        }
+                    )
+                    skip_counts["earnings"] += 1
+                    _pause(sleep_seconds)
                     continue
-            elif EXCLUDE_UNKNOWN_EARNINGS:
-                print(f"{t}: EARNINGS DATE UNKNOWN - SKIPPED")
-                excluded.append({"Ticker": t, "Next_Earnings": None, "Days_To_Earnings": np.nan})
-                time.sleep(0.2)
+
+        try:
+            chain_cache: dict[str, Any] = {}
+            hv_result = get_hv_and_price(symbol, tk=tk)
+            price = hv_result.price
+            if not np.isfinite(price) or price <= 0:
+                print(f"{symbol}: NO PRICE")
+                skip_counts["no_price"] += 1
+                _pause(sleep_seconds)
                 continue
-            else:
-                print(f"{t}: warning - earnings date unknown, keeping")
+            if not all(np.isfinite(value) and value > 0 for value in (hv_result.hv10, hv_result.hv20, hv_result.hv30)):
+                print(
+                    f"{symbol}: INVALID HV (HV10={hv_result.hv10:.2f}, "
+                    f"HV20={hv_result.hv20:.2f}, HV30={hv_result.hv30:.2f}) - SKIPPED"
+                )
+                skip_counts["invalid_hv"] += 1
+                _pause(sleep_seconds)
+                continue
+            contract_info = get_atm_contract_info(
+                symbol,
+                price,
+                tk=tk,
+                chain_cache=chain_cache,
+            )
+            if contract_info is None:
+                print(f"{symbol}: NO CONTRACT")
+                skip_counts["no_contract"] += 1
+                _pause(sleep_seconds)
+                continue
+            q = get_dividend_yield(symbol, price, tk=tk)
+            iv30_result = get_iv30_interp_and_nearest(
+                symbol,
+                price,
+                contract_info.candidates,
+                q=q,
+                tk=tk,
+                chain_cache=chain_cache,
+            )
+            if not np.isfinite(iv30_result.iv30):
+                print(f"{symbol}: NO IV30")
+                skip_counts["no_iv30"] += 1
+                _pause(sleep_seconds)
+                continue
+            current_contract_iv = get_expiry_iv(
+                symbol,
+                contract_info.exp_str,
+                price,
+                q=q,
+                tk=tk,
+                chain_cache=chain_cache,
+                target_strike=contract_info.strike,
+            )
+            current_iv_pct = current_contract_iv * 100.0 if np.isfinite(current_contract_iv) else np.nan
+            rank_result = get_iv_rank(
+                symbol,
+                current_iv_pct,
+                hv_result.history,
+                contract_info,
+                q=q,
+            )
+            vrp30 = iv30_result.iv30 / hv_result.hv30 if hv_result.hv30 > 0 else np.nan
+            vrp20 = iv30_result.iv30 / hv_result.hv20 if hv_result.hv20 > 0 else np.nan
+            results.append(
+                {
+                    "Ticker": symbol,
+                    "Type": "ETF/INDEX" if symbol in TIER1_INDEX else "STOCK",
+                    "Price": _round_or_nan(price, 2),
+                    "Scan_Timestamp": scan_timestamp,
+                    "Data_Source": "yfinance",
+                    "Expiry": iv30_result.expiries,
+                    "Next_Earnings": next_earn if next_earn is not None else "",
+                    "Days_To_Earnings": days_to_earn,
+                    "HV10": _round_or_nan(hv_result.hv10, 2),
+                    "HV20": _round_or_nan(hv_result.hv20, 2),
+                    "HV30": _round_or_nan(hv_result.hv30, 2),
+                    "IV30": _round_or_nan(iv30_result.iv30, 2),
+                    "IV30_nearest": _round_or_nan(iv30_result.nearest, 2),
+                    "IV_low_hist": _round_or_nan(rank_result.low, 2),
+                    "IV_high_hist": _round_or_nan(rank_result.high, 2),
+                    "IV_Rank": _round_or_nan(rank_result.rank, 1),
+                    "IV_Perc": _round_or_nan(rank_result.percentile, 1),
+                    "IV_Rank_N": rank_result.n_points,
+                    "IV_Rank_Expiry": contract_info.exp_str,
+                    "IV_Rank_Strike": _round_or_nan(contract_info.strike, 2),
+                    "VRP_30": _round_or_nan(vrp30, 2),
+                    "VRP_20": _round_or_nan(vrp20, 2),
+                    "Prem30": _round_or_nan(iv30_result.iv30 - hv_result.hv30, 2),
+                }
+            )
+            print(
+                f"{symbol}: HV30 {hv_result.hv30:.1f}% IV30 {iv30_result.iv30:.1f}% "
+                f"VRP30 {vrp30:.2f} | IV Rank {_format_optional_number(rank_result.rank, 0)}% "
+                f"(Low {_format_optional_number(rank_result.low, 1)}% "
+                f"High {_format_optional_number(rank_result.high, 1)}%, "
+                f"n={rank_result.n_points})"
+            )
+        except Exception as exc:
+            logger.warning("%s: unexpected error - skipping: %s", symbol, exc)
+            print(f"{symbol}: ERROR - SKIPPED")
+            skip_counts["error"] += 1
+        _pause(sleep_seconds)
 
-        hv10, hv20, hv30, price, hist_1y = get_hv_and_price(t)
-        if np.isnan(price):
-            print(f"{t}: NO PRICE")
-            time.sleep(0.3)
-            continue
-        cinfo = get_atm_contract_info(t, price)
-        if cinfo is None:
-            print(f"{t}: NO CONTRACT")
-            time.sleep(0.3)
-            continue
-        q = get_dividend_yield(t, price)
-        iv30_interp, iv30_nearest, _dtes, exps = get_iv30_interp_and_nearest(t, price, cinfo["candidates"], q=q)
-        if np.isnan(iv30_interp):
-            print(f"{t}: NO IV30")
-            time.sleep(0.3)
-            continue
-
-        iv_rank, iv_low_52w, iv_high_52w, iv_perc, _n_pts = get_iv_rank(t, iv30_interp, price, hist_1y, cinfo, q=q)
-
-        vrp30 = iv30_interp / hv30 if hv30 > 0 else np.nan
-        vrp20 = iv30_interp / hv20 if hv20 > 0 else np.nan
-
-        results.append(
-            {
-                "Ticker": t,
-                "Type": "ETF/INDEX" if t in TIER1_INDEX else "STOCK",
-                "Price": round(price, 2),
-                "Expiry": exps,
-                "Next_Earnings": next_earn if next_earn is not None else "",
-                "Days_To_Earnings": days_to_earn,
-                "HV10": round(hv10, 2),
-                "HV20": round(hv20, 2),
-                "HV30": round(hv30, 2),
-                "IV30": round(iv30_interp, 2),
-                "IV30_nearest": round(iv30_nearest, 2),
-                "IV_low_52w": round(iv_low_52w, 2) if not np.isnan(iv_low_52w) else np.nan,
-                "IV_high_52w": round(iv_high_52w, 2) if not np.isnan(iv_high_52w) else np.nan,
-                "IV_Rank": round(iv_rank, 1) if not np.isnan(iv_rank) else np.nan,
-                "IV_Perc": round(iv_perc, 1) if not np.isnan(iv_perc) else np.nan,
-                "VRP_30": round(vrp30, 2),
-                "VRP_20": round(vrp20, 2),
-                "Prem30": round(iv30_interp - hv30, 2),
-            }
-        )
-        print(
-            f"{t}: HV30 {hv30:.1f}% IV30 {iv30_interp:.1f}% VRP30 {vrp30:.2f} | IV Rank {iv_rank:.0f}% (Low {iv_low_52w:.1f}% High {iv_high_52w:.1f}%)"
-        )
-        time.sleep(0.4)
-
-    pd.DataFrame(excluded, columns=["Ticker", "Next_Earnings", "Days_To_Earnings"]).to_csv(
-        EARNINGS_EXCLUDED_CSV, index=False
-    )
+    excluded_df = pd.DataFrame(excluded, columns=EXCLUDED_COLUMNS)
+    excluded_df.to_csv(earnings_path, index=False)
     if excluded:
-        print(f"\nExcluded {len(excluded)} symbols for earnings -> {EARNINGS_EXCLUDED_CSV}")
+        print(f"\nExcluded {len(excluded)} symbols -> {earnings_path}")
 
-    df = pd.DataFrame(results)
-    if df.empty:
+    if skip_counts:
+        summary = ", ".join(f"{key}={value}" for key, value in sorted(skip_counts.items()))
+        print(f"Skipped summary: {summary}")
+
+    if not results:
+        pd.DataFrame(columns=RESULT_COLUMNS).to_csv(results_path, index=False)
         print("No data")
         return
-    df.to_csv(SCAN_RESULTS_CSV, index=False)
-    print(f"\nSaved {len(df)} scanned symbols -> {SCAN_RESULTS_CSV}")
+    df = pd.DataFrame(results, columns=RESULT_COLUMNS)
+    df.to_csv(results_path, index=False)
+    print(f"\nSaved {len(df)} scanned symbols -> {results_path}")
     df_vrp = df[df["VRP_30"] > VRP_THRESHOLD].sort_values("VRP_30", ascending=False)
     print(f"\n=== VRP_30 > {VRP_THRESHOLD} (Schwab matched, no earnings in next {EARNINGS_WINDOW_DAYS} days) ===")
     print(df_vrp.to_string(index=False))
